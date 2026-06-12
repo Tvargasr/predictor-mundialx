@@ -1,4 +1,14 @@
 #!/usr/bin/env python3
+"""
+CLI entry point.
+
+Two modes:
+
+  * Default (no flag): print the current WC 2026 teams ranked by Elo,
+    then run the full prediction pipeline and write the CSV.
+  * ``--backtest``: walk-forward backtest on WC 2010, 2014, 2018, 2022
+    and print a summary table.
+"""
 import argparse
 import random
 import numpy as np
@@ -12,7 +22,13 @@ from src.fixtures import load_wc_fixtures
 
 
 def print_elo_ranking(results_path: str, former_names_path: str) -> None:
-    """Print WC 2026 teams ranked by current ELO."""
+    """
+    Print the 48 WC 2026 teams ranked by their current Elo rating.
+
+    "Current" means as of tomorrow (today + 1 day) so that any match
+    completed today is included via the strictly-before-date semantics
+    of :class:`EloIndex`.
+    """
     results_df = pd.read_csv(results_path, parse_dates=["date"])
     former_names_df = pd.read_csv(
         former_names_path, parse_dates=["start_date", "end_date"]
@@ -68,12 +84,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--quiet",
         action="store_true",
-        help="Suppress progress output",
+        help="Suppress progress output (applies to both prediction and backtest)",
     )
     return parser.parse_args()
 
 
 def main() -> None:
+    """Top-level dispatch: backtest vs full prediction pipeline."""
     args = parse_args()
 
     random.seed(args.seed)
@@ -83,12 +100,16 @@ def main() -> None:
     former_names_path = f"{args.data_dir}/former_names.csv"
 
     if args.backtest:
-        print("Running walk-forward backtest on past World Cups...")
+        if not args.quiet:
+            print("Running walk-forward backtest on past World Cups...")
         results_df = pd.read_csv(results_path, parse_dates=["date"])
         former_names_df = pd.read_csv(former_names_path, parse_dates=["start_date", "end_date"])
         results_df = normalize_results(results_df, former_names_df)
 
         backtest_df = backtest_world_cups(results_df, years=[2010, 2014, 2018, 2022])
+
+        if args.quiet:
+            return
 
         print("\n" + "=" * 65)
         print("  BACKTEST RESULTS — WC Group Stage Outcome Prediction")
@@ -112,7 +133,8 @@ def main() -> None:
             )
         print("=" * 65 + "\n")
     else:
-        print_elo_ranking(results_path, former_names_path)
+        if not args.quiet:
+            print_elo_ranking(results_path, former_names_path)
         run_prediction_pipeline(
             results_path=results_path,
             former_names_path=former_names_path,

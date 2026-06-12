@@ -1,3 +1,10 @@
+"""
+End-to-end WC 2026 prediction pipeline.
+
+Loads the raw CSVs, normalizes team names, replays Elo history, engineers
+features, trains models on a temporal train/validation split, retrains on
+the full dataset, and emits the 72-row group-stage prediction CSV.
+"""
 import numpy as np
 import pandas as pd
 
@@ -30,7 +37,17 @@ def format_output(
     home_goals_pred: list[int],
     away_goals_pred: list[int],
 ) -> pd.DataFrame:
-    """Assemble the final output DataFrame."""
+    """
+    Assemble the final output DataFrame.
+
+    `final_probs` must follow the canonical pipeline column order
+    ``[away_win, draw, home_win]`` — that's the order
+    :func:`predict_outcome_probs` and :func:`ensemble_probabilities`
+    produce. This function unpacks them into the human-friendly
+    ``home_win_prob / draw_prob / away_win_prob`` columns used in the CSV
+    and tags each row with a single-letter `predicted_result` derived
+    from the predicted scoreline.
+    """
     away_win_prob = final_probs[:, 0]
     draw_prob = final_probs[:, 1]
     home_win_prob = final_probs[:, 2]
@@ -55,7 +72,7 @@ def format_output(
 
 
 def print_group_summary(predictions_df: pd.DataFrame) -> None:
-    """Pretty-print group-by-group results to stdout."""
+    """Pretty-print the 12 groups to stdout, one match per line."""
     print("\n" + "=" * 70)
     print("  FIFA WORLD CUP 2026 — GROUP STAGE PREDICTIONS")
     print("=" * 70)
@@ -86,7 +103,27 @@ def run_prediction_pipeline(
     random_seed: int = 42,
     verbose: bool = True,
 ) -> pd.DataFrame:
-    """Full end-to-end prediction pipeline."""
+    """
+    Full end-to-end prediction pipeline.
+
+    Stages:
+
+    1.  Load CSVs and normalize team names.
+    2.  Split completed matches from the 72 WC 2026 fixtures.
+    3.  Replay Elo history on all completed matches.
+    4.  Build the feature matrix from 2000 onwards.
+    5.  Temporal train/validation split at 2022-01-01.
+    6.  Train the outcome and goals models on the pre-2022 split.
+    7.  Tune classification thresholds on the validation predictions
+        (used for evaluation only — see :data:`WC_WIN_THRESHOLD` below).
+    8.  Report validation metrics.
+    9.  Retrain both models on the full dataset (no holdout) so the
+        final predictions use every available match.
+    10. Build feature rows for the 72 WC 2026 fixtures.
+    11. Predict — ensemble the calibrated classifier with the Poisson
+        Dixon-Coles marginals, then derive a scoreline for each match.
+    12. Write the CSV and pretty-print the per-group summary.
+    """
     np.random.seed(random_seed)
 
     # ── 1. Load & normalize ──────────────────────────────────────────────────
@@ -126,7 +163,8 @@ def run_prediction_pipeline(
     train_split = train_df[train_mask]
     val_split = train_df[val_mask]
 
-    # Competitive-only subsets for outcome model
+    # Competitive-only subsets for the outcome model (friendlies poison
+    # the win/draw/loss signal).
     comp_train = filter_competitive(train_split)
     comp_val = filter_competitive(val_split)
 
@@ -136,7 +174,7 @@ def run_prediction_pipeline(
     X_comp_val = comp_val[FEATURE_COLS]
     y_out_val = comp_val["outcome"]
 
-    # All matches for goals model
+    # Goals model uses every match (Poisson copes with friendlies).
     y_home_train = train_split["home_goals"]
     y_away_train = train_split["away_goals"]
 
@@ -202,6 +240,9 @@ def run_prediction_pipeline(
         home_model_final, away_model_final, pred_features
     )
 
+    # Convert Dixon-Coles marginals from (home, draw, away) to the
+    # canonical (away, draw, home) order so it lines up with the
+    # classifier output before ensembling.
     poisson_probs = np.array([
         [a, d, h]
         for h, d, a in (
@@ -212,9 +253,15 @@ def run_prediction_pipeline(
 
     final_probs = ensemble_probabilities(logistic_probs, poisson_probs, logistic_weight=0.6)
 
-    # For WC scoreline prediction use a fixed 0.45 win threshold so that
-    # close games get predicted as draws (realistic ~20% draw rate).
-    # The optimized thresholds above are used for accuracy evaluation only.
+    # WC_WIN_THRESHOLD: deliberately fixed at 0.45 for the *prediction*
+    # path even though step 7 tuned data-driven thresholds for the
+    # evaluation path. Rationale: the tuned thresholds were fit to a
+    # different model (pre-2022 only) and to a different objective
+    # (validation accuracy); transferring them to the full-data final
+    # model is shaky. 0.45 produces a realistic ~20% draw rate at WC
+    # group stage. The tuned values stay informative — they tell us
+    # how well-calibrated the validation model is — but they are not
+    # applied to the production prediction.
     WC_WIN_THRESHOLD = 0.45
     away_p = final_probs[:, 0]
     home_p = final_probs[:, 2]

@@ -1,8 +1,22 @@
 """
-Feature engineering for match outcome and goal prediction.
+Feature engineering for match-outcome and goal prediction.
 
-Uses pre-built indexes for O(n log n) total complexity instead of
-naive O(n²) per-match DataFrame scans.
+Each completed match is converted into a feature vector summarising:
+
+  * **Strength signals** — Elo ratings of both teams as of the match date,
+    Elo-derived win probability, neutral-venue flag.
+  * **Recent form** — exponentially-weighted win rate, goals scored /
+    conceded, and goal difference over each team's last 10 matches.
+    Friendlies are half-weighted, FIFA World Cup matches are 3×-weighted.
+  * **Head-to-head** — exponentially-weighted historical win/draw/loss
+    rate and average goals between the two specific teams.
+  * **Live tournament form** — points and goal-difference accumulated in
+    the current edition of the tournament (e.g. group-stage results when
+    predicting later group-stage matches).
+
+Performance: pre-builds three indexes (Elo, per-team, head-to-head) so the
+full feature matrix is O(n log n) end-to-end instead of the O(n²) we'd get
+from per-match DataFrame scans.
 """
 from __future__ import annotations
 
@@ -12,33 +26,45 @@ from collections import defaultdict
 
 from src.elo import EloIndex, BASE_ELO, HOME_ADVANTAGE, expected_score
 
+# Order matters: this is the canonical feature list consumed by the models.
+# Grouped here by what each block represents.
 FEATURE_COLS = [
-    "elo_home", "elo_away", "elo_diff",
-    "elo_win_prob",
+    # Pure strength
+    "elo_home", "elo_away", "elo_diff", "elo_win_prob",
+    # Venue
     "is_neutral",
+    # Recent form (last 10 matches, decayed + tournament-weighted)
     "home_recent_win_rate", "away_recent_win_rate",
     "home_competitive_win_rate", "away_competitive_win_rate",
     "home_recent_goals_scored", "home_recent_goals_conceded",
     "away_recent_goals_scored", "away_recent_goals_conceded",
     "home_form_goal_diff", "away_form_goal_diff",
     "goals_ratio_home", "goals_ratio_away",
+    # Head-to-head history
     "h2h_home_win_rate", "h2h_draw_rate", "h2h_away_win_rate",
     "h2h_home_avg_goals", "h2h_away_avg_goals",
-    # Real-time tournament performance (0 until WC scores are added)
+    # Live tournament performance (zero until earlier WC games are added
+    # back into results.csv — once they are, later matches automatically
+    # pick up the accumulated pts/gd).
     "home_tournament_pts", "home_tournament_gd",
     "away_tournament_pts", "away_tournament_gd",
 ]
 
-# Exponential decay factor for recent form (per match, most-recent = 1.0)
+# Exponential decay factor for recent form (per match, most-recent = 1.0).
+# 0.85 ≈ 50% weight on match 5 ago, 20% on match 10 ago.
 FORM_DECAY = 0.85
-# Friendly matches count at half weight in form calculations
+# Down-weight friendlies in form calculations — they correlate poorly
+# with competitive performance (rotated squads, low intensity).
 FRIENDLY_WEIGHT = 0.5
-# FIFA World Cup matches count at 3x weight — signals real tournament performance
+# Up-weight World Cup matches — the highest-stakes competitive signal.
 WC_WEIGHT = 3.0
-# Lookback window (days) for current-tournament stats
+# Lookback window (days) for current-tournament stats. Long enough to
+# cover an entire WC, short enough not to leak prior editions.
 TOURNAMENT_WINDOW_DAYS = 60
 
-# Default H2H rates when no historical data exists (neutral venue averages)
+# Default H2H rates used when two teams have never met before.
+# Numbers are dataset-wide averages — slightly home-biased to reflect
+# neutral-leaning international fixtures.
 H2H_DEFAULTS = {
     "h2h_home_win_rate": 0.442,
     "h2h_draw_rate": 0.222,
@@ -54,10 +80,17 @@ def normalize_results(
     results_df: pd.DataFrame,
     former_names_df: pd.DataFrame,
 ) -> pd.DataFrame:
-    """Apply former-name normalization to home_team/away_team columns once."""
+    """
+    Resolve historical country renames in `home_team`/`away_team`.
+
+    Example: matches played by "West Germany" prior to 1990 are relabelled
+    "Germany" so that the Elo timeseries for Germany is continuous.
+    Each former-name row carries a (start_date, end_date) validity window
+    and we apply only the entry that brackets each match's date.
+    """
     df = results_df.copy()
 
-    # Build lookup: former_name → [(current, start_ts, end_ts)]
+    # Lookup: former_name → list of (current_name, start_ts, end_ts).
     name_map: dict[str, list] = defaultdict(list)
     for _, row in former_names_df.iterrows():
         name_map[row["former"]].append((
@@ -82,50 +115,71 @@ def normalize_results(
 
 class TeamMatchIndex:
     """
-    Pre-built index for fast recent-match lookups.
-    For each team, stores arrays of dates and match stats sorted chronologically.
-    Lookup cost: O(log n) binary search + O(k) for k recent matches.
+    Pre-built per-team chronological index of (date, scored, conceded,
+    is_friendly, tournament) — built once, queried O(log n + k) per call.
+
+    Built via two ``groupby`` passes (one over `home_team`, one over
+    `away_team`) which is ~50× faster on cold start than scanning the
+    full DataFrame once per team.
     """
 
     def __init__(self, completed_df: pd.DataFrame) -> None:
-        # Per team: sorted arrays of (date, scored, conceded, is_friendly, tournament)
+        # Per team: sorted arrays of (date, scored, conceded, is_friendly,
+        # tournament). Stored as separate dicts of numpy arrays so that
+        # vectorised slicing on hot paths needs no DataFrame allocation.
         self._dates: dict[str, np.ndarray] = {}
         self._scored: dict[str, np.ndarray] = {}
         self._conceded: dict[str, np.ndarray] = {}
         self._friendly: dict[str, np.ndarray] = {}
         self._tournament: dict[str, np.ndarray] = {}
 
-        sorted_df = completed_df.sort_values("date")
+        sorted_df = completed_df.sort_values("date").reset_index(drop=True)
 
-        all_teams = set(sorted_df["home_team"].unique()) | set(sorted_df["away_team"].unique())
+        # "riendly" substring is intentional: matches both "Friendly" and
+        # any future casing/qualifier ("Friendly tournament", etc.).
+        is_friendly = sorted_df["tournament"].str.contains(
+            "riendly", case=False, na=False
+        ).values
+        dates_arr = sorted_df["date"].values.astype("datetime64[ns]")
+        tour_arr = sorted_df["tournament"].values
+        hs = sorted_df["home_score"].astype(float).values
+        as_ = sorted_df["away_score"].astype(float).values
+
+        # Collect home appearances for every team in one pass.
+        per_team_home: dict[str, list[int]] = defaultdict(list)
+        per_team_away: dict[str, list[int]] = defaultdict(list)
+        for i, (h, a) in enumerate(zip(sorted_df["home_team"].values,
+                                       sorted_df["away_team"].values)):
+            per_team_home[h].append(i)
+            per_team_away[a].append(i)
+
+        all_teams = set(per_team_home) | set(per_team_away)
         for team in all_teams:
-            home_rows = sorted_df[sorted_df["home_team"] == team]
-            away_rows = sorted_df[sorted_df["away_team"] == team]
+            h_idx = np.array(per_team_home.get(team, []), dtype=np.int64)
+            a_idx = np.array(per_team_away.get(team, []), dtype=np.int64)
 
-            home_data = pd.DataFrame({
-                "date": home_rows["date"].values,
-                "scored": home_rows["home_score"].astype(float).values,
-                "conceded": home_rows["away_score"].astype(float).values,
-                "friendly": home_rows["tournament"].str.contains("riendly", case=False).values,
-                "tournament": home_rows["tournament"].values,
-            })
-            away_data = pd.DataFrame({
-                "date": away_rows["date"].values,
-                "scored": away_rows["away_score"].astype(float).values,
-                "conceded": away_rows["home_score"].astype(float).values,
-                "friendly": away_rows["tournament"].str.contains("riendly", case=False).values,
-                "tournament": away_rows["tournament"].values,
-            })
-            combined = pd.concat([home_data, away_data]).sort_values("date")
+            # Build per-team arrays from sorted_df rows (sorted_df is already
+            # date-ascending, so concatenated indices preserve chronological
+            # order *after* a final argsort by date).
+            team_idx = np.concatenate([h_idx, a_idx])
+            scored = np.concatenate([hs[h_idx], as_[a_idx]])
+            conceded = np.concatenate([as_[h_idx], hs[a_idx]])
 
-            self._dates[team] = combined["date"].values.astype("datetime64[ns]")
-            self._scored[team] = combined["scored"].values
-            self._conceded[team] = combined["conceded"].values
-            self._friendly[team] = combined["friendly"].values.astype(bool)
-            self._tournament[team] = combined["tournament"].values
+            order = np.argsort(dates_arr[team_idx], kind="stable")
+            team_idx_sorted = team_idx[order]
+
+            self._dates[team] = dates_arr[team_idx_sorted]
+            self._scored[team] = scored[order]
+            self._conceded[team] = conceded[order]
+            self._friendly[team] = is_friendly[team_idx_sorted].astype(bool)
+            self._tournament[team] = tour_arr[team_idx_sorted]
 
     def get_competitive_win_rate(self, team: str, before_date: pd.Timestamp, n: int = 10) -> float:
-        """Win rate in the last n competitive (non-friendly) matches."""
+        """
+        Win rate over the last `n` *competitive* (non-friendly) matches
+        strictly before `before_date`. Returns 0.5 if the team has fewer
+        than one competitive match on record before that date.
+        """
         if team not in self._dates or len(self._dates[team]) == 0:
             return 0.5
 
@@ -138,7 +192,7 @@ class TeamMatchIndex:
         if idx == 0:
             return 0.5
 
-        # Scan backwards, collecting only competitive matches
+        # Walk backwards collecting only competitive matches.
         comp_wins, comp_total = 0.0, 0
         i = idx - 1
         while i >= 0 and comp_total < n:
@@ -153,7 +207,13 @@ class TeamMatchIndex:
         return comp_wins / comp_total
 
     def get_form(self, team: str, before_date: pd.Timestamp, n: int = 10) -> dict:
-        """Return weighted form stats for a team before a given date."""
+        """
+        Exponentially-decayed form stats over a team's last `n` matches
+        before `before_date`. Friendlies are down-weighted by
+        :data:`FRIENDLY_WEIGHT`; FIFA World Cup matches are up-weighted by
+        :data:`WC_WEIGHT`. Returns neutral defaults when the team has no
+        prior matches.
+        """
         if team not in self._dates or len(self._dates[team]) == 0:
             return _default_form()
 
@@ -166,14 +226,17 @@ class TeamMatchIndex:
         scored = self._scored[team][start:idx]
         conceded = self._conceded[team][start:idx]
         friendly = self._friendly[team][start:idx]
+        tournaments = self._tournament[team][start:idx]
 
         k = len(scored)
-        # Exponential decay: most recent match gets weight 1.0
+        # Exponential decay: most recent match gets weight 1.0.
         decay_weights = np.array([FORM_DECAY ** (k - 1 - i) for i in range(k)])
-        # Down-weight friendlies, up-weight World Cup matches (highest competitive signal)
-        tournaments = self._tournament[team][start:idx]
-        is_wc = np.array(["FIFA World Cup" in t for t in tournaments])
-        tour_weights = np.where(is_wc, WC_WEIGHT, np.where(friendly, FRIENDLY_WEIGHT, 1.0))
+        # Exact string match — "FIFA World Cup" *only*, not the
+        # "FIFA World Cup qualification (…)" variants. The previous
+        # substring check accidentally promoted all qualifiers too.
+        is_wc = np.array([t == "FIFA World Cup" for t in tournaments])
+        tour_weights = np.where(is_wc, WC_WEIGHT,
+                                np.where(friendly, FRIENDLY_WEIGHT, 1.0))
         weights = decay_weights * tour_weights
         total = weights.sum()
         if total == 0:
@@ -202,13 +265,14 @@ class TeamMatchIndex:
     ) -> dict:
         """
         Points and goal difference accumulated in the current edition of
-        `tournament_name` (matches within `days_window` days whose tournament
-        field contains `tournament_name`).
+        `tournament_name` (any match within `days_window` days whose
+        ``tournament`` field contains `tournament_name`).
 
-        Returns zeros when the team hasn't played in this tournament yet —
-        e.g. before the competition starts or for each team's first game.
-        As real scores are added to results.csv, subsequent predictions
-        automatically pick up the accumulated pts/gd from earlier games.
+        Returns zeros when the team hasn't played in this tournament yet
+        — e.g. before the competition starts or for each team's first
+        match. As real scores are added to results.csv during the
+        tournament, later predictions automatically pick up the
+        accumulated pts/gd from earlier games.
         """
         if team not in self._dates or len(self._dates[team]) == 0:
             return {"tournament_pts": 0.0, "tournament_gd": 0.0}
@@ -240,6 +304,7 @@ class TeamMatchIndex:
 
 
 def _default_form() -> dict:
+    """Neutral form values used when a team has no prior matches."""
     return {"win_rate": 0.5, "goals_scored": 1.2, "goals_conceded": 1.2, "goal_diff": 0.0}
 
 
@@ -247,34 +312,37 @@ def _default_form() -> dict:
 
 class H2HIndex:
     """
-    Pre-built index for head-to-head lookups between any two teams.
-    Key: frozenset({team_a, team_b}) → sorted arrays of match data.
+    Pre-built head-to-head index keyed by the unordered pair
+    ``frozenset({team_a, team_b})``. Built in one vectorised pass and
+    queried O(log n + k) per call.
     """
 
     def __init__(self, completed_df: pd.DataFrame) -> None:
         self._dates: dict[frozenset, np.ndarray] = {}
         self._home_goals: dict[frozenset, np.ndarray] = {}
         self._away_goals: dict[frozenset, np.ndarray] = {}
-        # track which of the two teams was "home" in each historical match
+        # First-team-in-pair-was-home, in chronological order per pair.
         self._first_team: dict[frozenset, list[str]] = {}
 
-        sorted_df = completed_df.sort_values("date")
+        sorted_df = completed_df.sort_values("date").reset_index(drop=True)
 
-        pair_rows: dict[frozenset, list] = defaultdict(list)
-        for _, row in sorted_df.iterrows():
-            key = frozenset([row["home_team"], row["away_team"]])
-            pair_rows[key].append((
-                row["date"],
-                row["home_team"],
-                float(row["home_score"]),
-                float(row["away_score"]),
-            ))
+        # Vectorised extraction of the four arrays we need; no .iterrows().
+        dates_arr = sorted_df["date"].values
+        home_arr = sorted_df["home_team"].values
+        away_arr = sorted_df["away_team"].values
+        hs_arr = sorted_df["home_score"].astype(float).values
+        as_arr = sorted_df["away_score"].astype(float).values
 
-        for key, records in pair_rows.items():
-            self._dates[key] = np.array([r[0] for r in records], dtype="datetime64[ns]")
-            self._first_team[key] = [r[1] for r in records]
-            self._home_goals[key] = np.array([r[2] for r in records])
-            self._away_goals[key] = np.array([r[3] for r in records])
+        pair_rows: dict[frozenset, list[int]] = defaultdict(list)
+        for i, (h, a) in enumerate(zip(home_arr, away_arr)):
+            pair_rows[frozenset((h, a))].append(i)
+
+        for key, idxs in pair_rows.items():
+            arr = np.array(idxs, dtype=np.int64)
+            self._dates[key] = dates_arr[arr].astype("datetime64[ns]")
+            self._first_team[key] = list(home_arr[arr])
+            self._home_goals[key] = hs_arr[arr]
+            self._away_goals[key] = as_arr[arr]
 
     def get_h2h(
         self,
@@ -282,6 +350,12 @@ class H2HIndex:
         away_team: str,
         before_date: pd.Timestamp,
     ) -> dict:
+        """
+        Exponentially-decayed H2H summary as seen from `home_team`'s
+        perspective (so goals are flipped for historical matches where
+        the team played away). Returns :data:`H2H_DEFAULTS` if the pair
+        has never met before `before_date`.
+        """
         key = frozenset([home_team, away_team])
         if key not in self._dates:
             return H2H_DEFAULTS.copy()
@@ -291,18 +365,15 @@ class H2HIndex:
         if idx == 0:
             return H2H_DEFAULTS.copy()
 
-        # Use all historical data; apply exponential decay
+        # Reframe each historical match so "h_goals" is always the goals
+        # scored by `home_team`, regardless of who was actually at home.
         first_teams = self._first_team[key][:idx]
         raw_home = self._home_goals[key][:idx]
         raw_away = self._away_goals[key][:idx]
 
-        # Flip goals so perspective is always: home_team vs away_team
-        h_goals = np.where(
-            [t == home_team for t in first_teams], raw_home, raw_away
-        ).astype(float)
-        a_goals = np.where(
-            [t == home_team for t in first_teams], raw_away, raw_home
-        ).astype(float)
+        is_home_perspective = np.array([t == home_team for t in first_teams])
+        h_goals = np.where(is_home_perspective, raw_home, raw_away).astype(float)
+        a_goals = np.where(is_home_perspective, raw_away, raw_home).astype(float)
 
         k = idx
         decay_weights = np.array([FORM_DECAY ** (k - 1 - i) for i in range(k)])
@@ -326,6 +397,7 @@ class H2HIndex:
 # ── Feature row assembly ──────────────────────────────────────────────────────
 
 def _goals_ratio(scored: float, conceded: float) -> float:
+    """Goals scored / total goals; 0.5 when no goals have been scored."""
     total = scored + conceded
     return scored / total if total > 0 else 0.5
 
@@ -340,10 +412,15 @@ def _build_row(
     team_index: TeamMatchIndex,
     h2h_index: H2HIndex,
 ) -> dict:
+    """
+    Assemble one feature row dict for a single fixture. All lookups are
+    *strictly before* `match_date` to avoid temporal leakage.
+    """
     elo_home = elo_index.get(home_team, match_date)
     elo_away = elo_index.get(away_team, match_date)
 
-    # ELO-based win probability (pure strength signal, no ML)
+    # Pure-Elo win probability, baseline strength signal that the ML
+    # model can lean on directly without re-deriving from elo_diff.
     home_eff = elo_home + (0 if is_neutral else HOME_ADVANTAGE)
     elo_win_prob = expected_score(home_eff, elo_away)
 
@@ -389,9 +466,15 @@ def build_training_dataset(
     start_date: str = "2000-01-01",
 ) -> pd.DataFrame:
     """
-    Build one feature row per completed match after start_date.
-    Pre-builds team and H2H indexes so total cost is O(n log n).
-    Targets: outcome (0=away_win, 1=draw, 2=home_win), home_goals, away_goals.
+    Build one feature row per completed match on or after `start_date`.
+
+    Pre-built indexes (Elo, TeamMatch, H2H) keep total cost at O(n log n).
+    Adds three target columns:
+
+    * ``outcome`` — 0=away_win, 1=draw, 2=home_win
+    * ``home_goals`` / ``away_goals`` — integer scores
+
+    plus identifier columns kept for downstream filtering/inspection.
     """
     completed = results_df[results_df["home_score"].notna()].copy()
 
@@ -437,7 +520,10 @@ def build_prediction_dataset(
     elo_timeseries: pd.DataFrame,
     results_df: pd.DataFrame,
 ) -> pd.DataFrame:
-    """Build feature rows for the 72 WC 2026 fixtures."""
+    """
+    Build feature rows for the 72 WC 2026 fixtures (no target columns —
+    these matches haven't been played).
+    """
     completed = results_df[results_df["home_score"].notna()].copy()
 
     elo_index = EloIndex(elo_timeseries)

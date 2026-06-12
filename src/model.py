@@ -1,9 +1,34 @@
-import math
+"""
+Modelling layer: outcome classifier, goal regressor, evaluation, backtest.
+
+Two complementary models are trained on the engineered features:
+
+  * **Outcome model** — 3-class classifier (away/draw/home) trained on
+    competitive (non-friendly) matches only. LightGBM if available,
+    falls back to an L2-logistic-regression pipeline. Output is
+    probability-calibrated with isotonic regression.
+  * **Goals model** — two independent Poisson GLMs (statsmodels) for
+    home- and away-goal rates, blended at scoreline level with a
+    Dixon-Coles (1997) low-score correction.
+
+Top-level utilities also expose:
+
+  * :func:`ensemble_probabilities` — convex combination of the outcome
+    classifier and the Dixon-Coles scoreline marginals.
+  * :func:`scoreline_with_wc_prior` — argmax scoreline subject to a
+    required result (H/D/A), blending the Poisson PMF with the empirical
+    WC scoreline distribution.
+  * :func:`backtest_world_cups` — walk-forward replay on past WC group
+    stages, used to validate that fixes don't degrade accuracy.
+"""
 import numpy as np
 import pandas as pd
 import statsmodels.api as sm
 from sklearn.calibration import CalibratedClassifierCV
-from sklearn.model_selection import TimeSeriesSplit
+from sklearn.linear_model import LogisticRegression
+from sklearn.preprocessing import StandardScaler
+from sklearn.pipeline import Pipeline
+from sklearn.model_selection import TimeSeriesSplit, GridSearchCV
 from sklearn.metrics import log_loss, accuracy_score
 from scipy.stats import poisson
 
@@ -12,14 +37,13 @@ try:
     _LGBM_AVAILABLE = True
 except ImportError:
     _LGBM_AVAILABLE = False
-    from sklearn.linear_model import LogisticRegression
-    from sklearn.preprocessing import StandardScaler
-    from sklearn.pipeline import Pipeline
-    from sklearn.model_selection import GridSearchCV
 
 from src.features import FEATURE_COLS, build_training_dataset, build_prediction_dataset
 from src.elo import compute_elo_timeseries
 
+# Feature subsets the Poisson GLMs use. Each home/away model is fed an
+# asymmetric view: the team's own attack signals plus the opponent's
+# defensive signals.
 POISSON_HOME_FEATURES = [
     "elo_home", "elo_away", "elo_diff", "is_neutral",
     "home_recent_goals_scored", "away_recent_goals_conceded",
@@ -33,10 +57,15 @@ POISSON_AWAY_FEATURES = [
     "away_tournament_pts", "away_tournament_gd",
 ]
 
+# Dixon-Coles ρ — controls the low-score correction (Dixon & Coles 1997).
+# Positive ρ deflates 1-1 outcomes and inflates 0-0/1-0/0-1; the empirical
+# football literature converges around 0.10–0.15.
 DIXON_COLES_RHO = 0.13
 
-# Historical WC 1994-2022 scoreline frequency (500 matches)
-WC_SCORELINE_PRIORS: dict[tuple[int, int], float] = {
+# Empirical scoreline frequencies from WC matches 1994–2022 (≈500 games),
+# used as a soft prior to nudge the Poisson argmax towards realistic
+# football scorelines. Values are auto-normalized below to sum to 1.0.
+_WC_SCORELINE_PRIORS_RAW: dict[tuple[int, int], float] = {
     (1, 0): 0.1120, (2, 1): 0.1080, (1, 1): 0.1020,
     (0, 1): 0.0960, (0, 0): 0.0780, (2, 0): 0.0700,
     (1, 2): 0.0680, (0, 2): 0.0580, (2, 2): 0.0480,
@@ -47,14 +76,26 @@ WC_SCORELINE_PRIORS: dict[tuple[int, int], float] = {
     (5, 0): 0.0060, (4, 2): 0.0040, (2, 4): 0.0040,
     (2, 5): 0.0040, (7, 0): 0.0040,
 }
+_PRIOR_TOTAL = sum(_WC_SCORELINE_PRIORS_RAW.values())
+# Normalize so blending with the model via (1-α)·p_model + α·p_prior is
+# meaningful — both summands live on the same probability scale.
+WC_SCORELINE_PRIORS: dict[tuple[int, int], float] = {
+    k: v / _PRIOR_TOTAL for k, v in _WC_SCORELINE_PRIORS_RAW.items()
+}
 
 
 def filter_competitive(df: pd.DataFrame) -> pd.DataFrame:
-    """Remove friendly matches, keeping only competitive fixtures."""
+    """Drop friendly matches (case-insensitive substring on 'friendly')."""
     return df[~df["tournament"].str.contains("riendly", case=False, na=False)].copy()
 
 
 def _dixon_coles_tau(i: int, j: int, lh: float, la: float, rho: float) -> float:
+    """
+    Dixon-Coles τ correction (1997) applied only to the four lowest-score
+    cells. Scales the independent-Poisson joint pmf to better match the
+    empirical over-representation of 0-0/1-0/0-1 and under-representation
+    of 1-1 in football. All other (i, j) return 1.0 (no correction).
+    """
     if i == 0 and j == 0:
         return 1.0 - lh * la * rho
     elif i == 1 and j == 0:
@@ -70,7 +111,18 @@ def train_outcome_model(
     X_train: pd.DataFrame,
     y_train: pd.Series,
 ) -> object:
-    """Train calibrated gradient boosting (LightGBM) classifier, fall back to logistic."""
+    """
+    Train the 3-class outcome model with isotonic calibration on top.
+
+    Uses LightGBM (gradient-boosted trees) when available — handles
+    feature interactions natively, no scaling needed. Falls back to an
+    L2-regularised logistic regression pipeline (StandardScaler + LR)
+    with GridSearchCV over C ∈ {0.01, 0.1, 1, 5}.
+
+    Calibration is via :class:`CalibratedClassifierCV` (isotonic) on a
+    3-fold TimeSeriesSplit so calibration data is always older than the
+    held-out fold being calibrated.
+    """
     if _LGBM_AVAILABLE:
         base = lgb.LGBMClassifier(
             objective="multiclass",
@@ -87,27 +139,23 @@ def train_outcome_model(
             verbose=-1,
         )
         tscv = TimeSeriesSplit(n_splits=3, gap=200)
-        # Simple CV for n_estimators via early stopping proxy
         calibrated = CalibratedClassifierCV(base, method="isotonic", cv=tscv)
         calibrated.fit(X_train[FEATURE_COLS], y_train)
         return calibrated
-    else:
-        from sklearn.linear_model import LogisticRegression
-        from sklearn.preprocessing import StandardScaler
-        from sklearn.pipeline import Pipeline
-        from sklearn.model_selection import GridSearchCV
-        base = LogisticRegression(
-            solver="lbfgs", class_weight="balanced",
-            max_iter=2000, random_state=42,
-        )
-        tscv = TimeSeriesSplit(n_splits=3, gap=100)
-        pipe = Pipeline([("scaler", StandardScaler()), ("lr", base)])
-        gs = GridSearchCV(pipe, {"lr__C": [0.01, 0.1, 1.0, 5.0]},
-                          cv=tscv, scoring="neg_log_loss", n_jobs=-1)
-        gs.fit(X_train[FEATURE_COLS], y_train)
-        calibrated = CalibratedClassifierCV(gs.best_estimator_, method="isotonic", cv=3)
-        calibrated.fit(X_train[FEATURE_COLS], y_train)
-        return calibrated
+
+    # Fallback path — no LightGBM available.
+    base = LogisticRegression(
+        solver="lbfgs", class_weight="balanced",
+        max_iter=2000, random_state=42,
+    )
+    tscv = TimeSeriesSplit(n_splits=3, gap=100)
+    pipe = Pipeline([("scaler", StandardScaler()), ("lr", base)])
+    gs = GridSearchCV(pipe, {"lr__C": [0.01, 0.1, 1.0, 5.0]},
+                      cv=tscv, scoring="neg_log_loss", n_jobs=-1)
+    gs.fit(X_train[FEATURE_COLS], y_train)
+    calibrated = CalibratedClassifierCV(gs.best_estimator_, method="isotonic", cv=3)
+    calibrated.fit(X_train[FEATURE_COLS], y_train)
+    return calibrated
 
 
 def train_goals_model(
@@ -115,7 +163,10 @@ def train_goals_model(
     y_home_train: pd.Series,
     y_away_train: pd.Series,
 ) -> tuple:
-    """Train two Poisson GLMs: one for home goals, one for away goals."""
+    """
+    Fit the home- and away-goal Poisson GLMs (statsmodels).
+    Returns the two fitted GLMResults objects.
+    """
     X_h = sm.add_constant(X_train[POISSON_HOME_FEATURES])
     X_a = sm.add_constant(X_train[POISSON_AWAY_FEATURES])
 
@@ -131,7 +182,11 @@ def train_goals_model(
 
 
 def predict_outcome_probs(model, X: pd.DataFrame) -> np.ndarray:
-    """Return array shape (n, 3): [away_win_prob, draw_prob, home_win_prob]."""
+    """
+    Predict 3-class probabilities. Output column order matches the
+    label encoding used throughout the pipeline:
+    ``[P(away_win), P(draw), P(home_win)]`` (classes 0, 1, 2).
+    """
     return model.predict_proba(X[FEATURE_COLS])
 
 
@@ -140,7 +195,7 @@ def predict_expected_goals(
     away_model,
     X: pd.DataFrame,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Return (home_lambdas, away_lambdas) arrays."""
+    """Return (home_lambdas, away_lambdas) — Poisson rates per match."""
     X_h = sm.add_constant(X[POISSON_HOME_FEATURES], has_constant="add")
     X_a = sm.add_constant(X[POISSON_AWAY_FEATURES], has_constant="add")
     return np.array(home_model.predict(X_h)), np.array(away_model.predict(X_a))
@@ -151,8 +206,11 @@ def find_optimal_thresholds(
     y_val: pd.Series,
 ) -> tuple[float, float]:
     """
-    Grid search over (home_threshold, draw_threshold) to maximise accuracy.
-    Decision rule: if home_prob >= th_home → H, elif draw_prob >= th_draw → D, else → A.
+    Grid search over (home_threshold, draw_threshold) that maximises
+    accuracy on the validation predictions.
+
+    These thresholds are used by :func:`evaluate_model` only — the
+    prediction pipeline applies a fixed ``WC_WIN_THRESHOLD`` instead.
     """
     best_acc = 0.0
     best_th_h, best_th_d = 0.45, 0.25
@@ -175,9 +233,20 @@ def predict_with_thresholds(
     th_draw: float = 0.25,
 ) -> np.ndarray:
     """
-    Convert probability array (n,3) to class labels using tuned thresholds.
-    Classes: 0=away_win, 1=draw, 2=home_win.
-    Priority: home first, then draw, then away.
+    Convert ``(n, 3)`` probability array → class labels using priority
+    thresholds rather than plain argmax.
+
+    Priority order:
+
+    1. If ``P(home) ≥ th_home`` → predict home win (class 2).
+    2. Else if ``P(draw) ≥ th_draw`` and ``P(draw) ≥ P(away)`` → draw (1).
+    3. Otherwise → away win (class 0).
+
+    This favours decisive predictions when the model is confident in a
+    home win, while still admitting draws as a fallback when the draw
+    probability is competitive — a better fit for the real ~24% draw
+    rate than the naïve argmax (which under-predicts draws because they
+    rarely dominate either home or away in a 3-class softmax).
     """
     preds = []
     for away_p, draw_p, home_p in probs:
@@ -196,7 +265,11 @@ def scoreline_to_outcome_probs(
     max_goals: int = 10,
     rho: float = DIXON_COLES_RHO,
 ) -> tuple[float, float, float]:
-    """P(home_win), P(draw), P(away_win) via Dixon-Coles corrected Poisson."""
+    """
+    P(home_win), P(draw), P(away_win) by summing the Dixon-Coles–
+    corrected joint Poisson pmf over an 11×11 scoreline grid and
+    normalising. Output order is (home, draw, away).
+    """
     home_win = draw = away_win = 0.0
     for i in range(max_goals + 1):
         p_i = poisson.pmf(i, home_lambda)
@@ -221,17 +294,23 @@ def scoreline_with_wc_prior(
     rho: float = DIXON_COLES_RHO,
 ) -> tuple[int, int]:
     """
-    Find the most probable scoreline consistent with `result` (H/D/A)
-    by blending the Poisson-Dixon-Coles model with the WC historical prior.
+    Most-probable scoreline consistent with a required `result`
+    ('H'/'D'/'A'), blending the Dixon-Coles–corrected Poisson pmf with
+    the empirical WC scoreline prior:
 
-    alpha controls how much weight the WC prior gets (0=pure model, 1=pure prior).
+        score(i, j) = (1 - α) · p_model(i, j) + α · p_prior(i, j)
+
+    `alpha` controls how much the historical prior pulls the argmax
+    toward common football scorelines (0 = pure model, 1 = pure prior).
+    The current default of 0.25 was tuned by hand to avoid the
+    Poisson model's tendency to over-pick 1-1.
     """
     best_p = -1.0
     best_i, best_j = (1, 0) if result == "H" else (1, 1) if result == "D" else (0, 1)
 
     for i in range(max_goals + 1):
         for j in range(max_goals + 1):
-            # Enforce consistency with the predicted result
+            # Skip scorelines inconsistent with the required result.
             if result == "H" and i <= j:
                 continue
             if result == "D" and i != j:
@@ -260,7 +339,10 @@ def lambda_to_scoreline(
     max_goals: int = 8,
     rho: float = DIXON_COLES_RHO,
 ) -> tuple[int, int]:
-    """Unconstrained argmax of DC-corrected joint probability matrix."""
+    """
+    Unconstrained argmax of the Dixon-Coles–corrected joint pmf — the
+    single most likely scoreline ignoring any result requirement.
+    """
     best_p = -1.0
     best_i, best_j = 1, 0
     for i in range(max_goals + 1):
@@ -278,6 +360,11 @@ def ensemble_probabilities(
     poisson_probs: np.ndarray,
     logistic_weight: float = 0.6,
 ) -> np.ndarray:
+    """
+    Convex combination of the outcome model and the Dixon-Coles scoreline
+    marginals, renormalised row-wise. Both inputs must share the
+    ``[away, draw, home]`` column order.
+    """
     combined = logistic_weight * logistic_probs + (1 - logistic_weight) * poisson_probs
     return combined / combined.sum(axis=1, keepdims=True)
 
@@ -293,6 +380,11 @@ def evaluate_model(
     th_home: float = 0.45,
     th_draw: float = 0.25,
 ) -> dict:
+    """
+    Compute headline metrics on a held-out set: accuracy under both the
+    naïve argmax and the threshold rule, multinomial log-loss, and MAE
+    on each team's goal-rate forecast vs. actual goals.
+    """
     probs = predict_outcome_probs(outcome_model, X_test)
     preds_argmax = np.argmax(probs, axis=1)
     preds_thresh = predict_with_thresholds(probs, th_home, th_draw)
@@ -320,20 +412,36 @@ def backtest_world_cups(
     results_df: pd.DataFrame,
     years: list[int] = [2010, 2014, 2018, 2022],
 ) -> pd.DataFrame:
-    """Walk-forward backtest on past World Cup group stages."""
+    """
+    Walk-forward backtest on past WC group stages.
+
+    For each `year`:
+      1. Train on everything strictly before that WC.
+      2. Build features for the group-stage matches (June of that year).
+      3. Score argmax accuracy, multinomial log-loss, and per-team goal MAE.
+
+    Years with too little training data (<500 feature rows) are skipped.
+    """
     results_rows = []
 
     for year in years:
-        cutoff = pd.Timestamp(f"{year}-06-01")
-        wc_end = pd.Timestamp(f"{year}-07-01")
+        # WC 2022 was played in Nov–Dec (Qatar); all others started in
+        # June. Use a calendar-wide window and restrict by tournament
+        # tag so the group stage gets isolated cleanly either way.
+        cutoff = pd.Timestamp(f"{year}-05-01")
+        wc_end = pd.Timestamp(f"{year + 1}-01-01")
 
         train_df = results_df[results_df["date"] < cutoff].copy()
-        wc_matches = results_df[
+        all_wc_matches = results_df[
             results_df["home_score"].notna() &
             (results_df["date"] >= cutoff) &
             (results_df["date"] < wc_end) &
             (results_df["tournament"] == "FIFA World Cup")
-        ].copy()
+        ].copy().sort_values("date")
+        # Group stage = first 48 matches in 2010/2014/2018 (8 groups of 4,
+        # 6 matches each) or first 48 in 2022 (8 groups of 4). The older
+        # 1998-2006 format also yields 48. Take the first 48 by date.
+        wc_matches = all_wc_matches.head(48).copy()
 
         if len(wc_matches) == 0:
             continue
@@ -346,12 +454,12 @@ def backtest_world_cups(
         if len(all_features) < 500:
             continue
 
-        # Outcome model: competitive matches only
+        # Outcome model: competitive matches only.
         comp_features = filter_competitive(all_features)
         X_comp = comp_features[FEATURE_COLS]
         y_out = comp_features["outcome"]
 
-        # Goals model: all matches
+        # Goals model: all matches (Poisson copes fine with friendlies).
         X_all = all_features[FEATURE_COLS]
         y_home = all_features["home_goals"]
         y_away = all_features["away_goals"]
